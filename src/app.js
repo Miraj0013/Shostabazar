@@ -48,7 +48,7 @@ app.use(express.static(path.join(ROOT, 'public'), { maxAge: config.isProd ? '7d'
 
 /* 3. Global rate limit + small body size limit (DoS hardening) */
 app.use(sec.limiters.global);
-app.use(express.urlencoded({ extended: false, limit: '10kb' }));
+app.use(express.urlencoded({ extended: false, limit: '10kb', parameterLimit: 100 }));
 app.use(cookieParser(config.sessionSecret));
 
 /* 4. Server-side sessions stored in MySQL.
@@ -88,7 +88,8 @@ app.use('/', require('./routes/auth'));
 app.use('/', require('./routes/market'));
 app.use('/account', require('./routes/account'));
 app.use('/admin', require('./routes/admin'));
-if (config.devMailbox) app.use('/dev', require('./routes/dev'));
+// Defense in depth: never mount developer-only routes in production.
+if (!config.isProd && config.devMailbox) app.use('/dev', require('./routes/dev'));
 
 /* 7. 404 + error handler (never leak stack traces to the browser) */
 app.use((req, res) => {

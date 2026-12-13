@@ -11,7 +11,7 @@ const COMMON_PASSWORDS = new Set([
   'password', 'password1', 'password123', '12345678', '123456789', '1234567890', 'qwerty123',
   'qwertyuiop', 'iloveyou', 'admin123', 'welcome1', 'letmein123', 'abc12345', 'football1',
   'monkey123', 'dragon123', 'sunshine1', 'princess1', 'passw0rd', 'p@ssw0rd', 'p@ssword1',
-  'bangladesh', 'bangladesh1', 'dhaka1234', 'shostabazar', 'Password@123', 'Admin@123',
+  'bangladesh', 'bangladesh1', 'dhaka1234', 'shostabazar', 'password@123', 'admin@123',
 ]);
 
 /** Text fields: trim, coerce to string and cap length (guards against arrays/objects in body). */
@@ -28,14 +28,14 @@ function isPhone(v) { return PHONE_RE.test(v); }
 function passwordProblems(password, { username = '', email = '' } = {}) {
   const p = typeof password === 'string' ? password : '';
   const problems = [];
-  if (p.length < security.passwordMinLength) problems.push(`Password must be at least ${security.passwordMinLength} characters.`);
-  if (p.length > 128) problems.push('Password must be at most 128 characters.');
+  if (Array.from(p).length < security.passwordMinLength) problems.push(`Password must be at least ${security.passwordMinLength} characters.`);
+  if (Buffer.byteLength(p, 'utf8') > security.passwordMaxBytes) problems.push(`Password must be no more than ${security.passwordMaxBytes} UTF-8 bytes (bcrypt limit).`);
   if (!/[a-z]/.test(p)) problems.push('Password needs a lowercase letter.');
   if (!/[A-Z]/.test(p)) problems.push('Password needs an uppercase letter.');
   if (!/[0-9]/.test(p)) problems.push('Password needs a number.');
   if (!/[^A-Za-z0-9]/.test(p)) problems.push('Password needs a special character (e.g. ! @ # $).');
   const lower = p.toLowerCase();
-  if (COMMON_PASSWORDS.has(p) || COMMON_PASSWORDS.has(lower)) problems.push('This password is too common.');
+  if (COMMON_PASSWORDS.has(lower)) problems.push('This password is too common.');
   if (username && lower.includes(username.toLowerCase())) problems.push('Password must not contain your username.');
   const local = email.split('@')[0];
   if (local && local.length >= 4 && lower.includes(local.toLowerCase())) problems.push('Password must not contain your email name.');
@@ -53,4 +53,14 @@ function toId(value) {
   return parseInt(value, 10);
 }
 
-module.exports = { str, isUsername, isEmail, isPhone, passwordProblems, toId, likePattern };
+/** Accept only same-origin absolute paths for post-login redirects. */
+function safeLocalPath(value) {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//') || value.includes('\\') || /[\u0000-\u001f\u007f]/.test(value)) return null;
+  try {
+    const base = 'https://local.invalid';
+    const parsed = new URL(value, base);
+    return parsed.origin === base ? `${parsed.pathname}${parsed.search}${parsed.hash}` : null;
+  } catch { return null; }
+}
+
+module.exports = { str, isUsername, isEmail, isPhone, passwordProblems, toId, likePattern, safeLocalPath };

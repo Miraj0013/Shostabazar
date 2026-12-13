@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS otp_codes (
   id          INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   user_id     INT UNSIGNED NOT NULL,
-  code_hash   CHAR(64)     NOT NULL,                      -- SHA-256 of the 6-digit code
+  code_hash   CHAR(64)     NOT NULL,                      -- HMAC-SHA-256 of the 6-digit code
   purpose     VARCHAR(20)  NOT NULL DEFAULT 'login',
   attempts    INT UNSIGNED NOT NULL DEFAULT 0,
   expires_at  DATETIME     NOT NULL,

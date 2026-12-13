@@ -7,6 +7,7 @@
 // variables are missing, the app must not fall back to development mode (which would
 // expose the dev mailbox with everyone's login codes) or to non-Secure cookies.
 process.env.NODE_ENV = process.env.NODE_ENV || 'production';
+process.env.NETLIFY = process.env.NETLIFY || 'true';
 process.env.COOKIE_SECURE = process.env.COOKIE_SECURE || 'true';
 process.env.DEV_MAILBOX = process.env.DEV_MAILBOX || 'false';
 process.env.DB_CONNECT_RETRIES = process.env.DB_CONNECT_RETRIES || '3'; // stay inside the function time limit

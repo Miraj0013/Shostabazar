@@ -7,12 +7,12 @@
   publish = "public"
 
 [build.environment]
-  NODE_VERSION = "22"            # Node 22 can require() ES-module-only packages (otplib -> @scure/base)
+  NODE_VERSION = "22.16.0"      # Meets the package.json engine requirement
 
 [functions]
   directory = "netlify/functions"
   node_bundler = "zisi"            # keep the normal folder layout (views/, database/schema.sql)
-  included_files = ["views/**", "database/schema.sql", "certs/**", "node_modules/express-mysql-session/schema.sql"]
+  included_files = ["views/**", "database/schema.sql", "node_modules/express-mysql-session/schema.sql"]
 
 # Send every request that is not a static file to the Express app.
 [[redirects]]

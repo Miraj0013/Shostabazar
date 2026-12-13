@@ -1,15 +1,19 @@
-// End-to-end security test of ShostaBazar over real HTTP (65 checks).
+// End-to-end security test of ShostaBazar over real HTTP (67 checks).
 //
-// Run against a FRESH, EMPTY database (it creates users alice/bob_seller):
-//   1. start the app:   npm start
-//   2. run the tests:   npm test
-// Reads DB_* and ADMIN_* from .env like the app does; TEST_BASE_URL defaults to APP_URL.
-// The dev mailbox must be enabled (DEV_MAILBOX=true) because OTP codes are read from it.
+// Run ONLY against a dedicated, disposable database whose name ends in _test.
+// Required: NODE_ENV=development, DEV_MAILBOX=true, TEST_ALLOW_DESTRUCTIVE=true,
+// and DB_NAME=shostabazar_test. The guard below prevents accidental use of a real database.
 const config = require('../src/config');
 const mysql = require('mysql2/promise');
 const totp = require('../src/utils/totp');
+const { hmac256, sha256 } = require('../src/utils/crypto');
 const BASE = process.env.TEST_BASE_URL || config.appUrl;
 const ADMIN = config.admin;
+if (process.env.NODE_ENV !== 'development' || process.env.DEV_MAILBOX !== 'true' ||
+    process.env.TEST_ALLOW_DESTRUCTIVE !== 'true' || !/_test$/i.test(config.db.database)) {
+  console.error('Refusing to run destructive HTTP tests. Use NODE_ENV=development, DEV_MAILBOX=true, TEST_ALLOW_DESTRUCTIVE=true and a dedicated DB_NAME ending in _test.');
+  process.exit(2);
+}
 let db;
 let pass = 0, fail = 0;
 function check(name, cond, extra = '') {
@@ -45,8 +49,12 @@ async function loginWithOtp(c, user, email, password) {
   if (r.location !== '/verify-2fa') return { step1: r };
   const mail = await lastMail(email, '%verification code%');
   const code = mail.subject.slice(0, 6);
+  const [[storedOtp]] = await db.query(
+    'SELECT code_hash FROM otp_codes WHERE user_id = (SELECT id FROM users WHERE email = ?) AND purpose = ? ORDER BY id DESC LIMIT 1',
+    [email, 'login']
+  );
   const r2 = await c.post('/verify-2fa', '/verify-2fa', { code });
-  return { step1: r, step2: r2, code };
+  return { step1: r, step2: r2, code, codeHash: storedOtp && storedOtp.code_hash };
 }
 
 (async () => {
@@ -63,13 +71,16 @@ async function loginWithOtp(c, user, email, password) {
   check('password stored as bcrypt hash', /^\$2[aby]\$12\$/.test(u.password_hash) && !u.password_hash.includes(PW));
   r = await a.post('/register', '/register', { username: 'alice', email: 'other@test.com', password: PW, confirm: PW, terms: 'on' });
   check('duplicate username rejected', r.status === 400);
+  const oversized = 'A'.repeat(36) + 'a1!'.repeat(13);
+  r = await a.post('/register', '/register', { username: 'alice_bytes', email: 'alice_bytes@test.com', password: oversized, confirm: oversized, terms: 'on' });
+  check('passwords over bcrypt 72-byte limit rejected', r.status === 400 && r.text.includes('72 UTF-8 bytes'));
   const b = new Client();
   await b.post('/register', '/register', { username: 'bob_seller', email: 'bob@test.com', password: PW, confirm: PW, terms: 'on' });
 
   console.log('\n2. Login + email/SMS OTP 2FA');
   let L = await loginWithOtp(a, 'alice', 'alice@test.com', PW);
   check('password step redirects to /verify-2fa', L.step1.location === '/verify-2fa');
-  check('OTP stored hashed, not plain', (await db.query('SELECT code_hash FROM otp_codes'))[0].every((o) => o.code_hash.length === 64));
+  check('OTP stored as keyed HMAC, not raw SHA/plain code', L.codeHash === hmac256(L.code) && L.codeHash !== sha256(L.code));
   const [[sms]] = await db.query("SELECT * FROM dev_mailbox WHERE channel = 'sms' ORDER BY id DESC LIMIT 1");
   check('OTP also sent by SMS (phone set)', sms && sms.body.includes(L.code));
   check('correct OTP signs in -> /dashboard', L.step2.location === '/dashboard');
@@ -89,7 +100,7 @@ async function loginWithOtp(c, user, email, password) {
   const nd = await lastMail('alice@test.com', 'New device%');
   check('new-device email sent', nd && nd.body.includes('Firefox on Windows'));
   const [[ndl]] = await db.query("SELECT COUNT(*) n FROM audit_logs WHERE event = 'NEW_DEVICE_LOGIN'");
-  check('NEW_DEVICE_LOGIN logged', ndl.n === 1);
+  check('first and additional unrecognised devices are logged', ndl.n === 2);
 
   console.log('\n4. Wrong OTP + lockout after 3 failures');
   const bc = new Client();
@@ -104,7 +115,9 @@ async function loginWithOtp(c, user, email, password) {
   check('lockout email sent', !!(await lastMail('bob@test.com', '%temporarily locked%')));
   await db.query('UPDATE users SET lock_until = NULL, failed_attempts = 0 WHERE username = ?', ['bob_seller']);
   r = await bc.post('/login', '/login', { username: 'bob_seller', password: PW });
-  r = await bc.post('/verify-2fa', '/verify-2fa', { code: '000000' });
+  const bobOtp = await lastMail('bob@test.com', '%verification code%');
+  const wrongBobCode = bobOtp.subject.slice(0, 6) === '000000' ? '000001' : '000000';
+  r = await bc.post('/verify-2fa', '/verify-2fa', { code: wrongBobCode });
   check('wrong OTP rejected', r.status === 401 && r.text.includes('Incorrect verification code'));
   const [[bobRow]] = await db.query('SELECT failed_attempts FROM users WHERE username = ?', ['bob_seller']);
   check('wrong OTP counts as failed attempt', bobRow.failed_attempts === 1);
@@ -123,8 +136,12 @@ async function loginWithOtp(c, user, email, password) {
   const NEWPW = 'N3w!Bazar#Pass';
   r = await fc.post(resetPath, resetPath, { password: 'short', confirm: 'short' });
   check('reset enforces policy', r.status === 400);
-  r = await fc.post(resetPath, resetPath, { password: NEWPW, confirm: NEWPW });
-  check('reset succeeds -> /login', r.status === 302 && r.location === '/login');
+  const fc2 = new Client();
+  const resetResults = await Promise.all([
+    fc.post(resetPath, resetPath, { password: NEWPW, confirm: NEWPW }),
+    fc2.post(resetPath, resetPath, { password: NEWPW, confirm: NEWPW }),
+  ]);
+  check('reset token succeeds only once under concurrent submissions', resetResults.filter((x) => x.status === 302 && x.location === '/login').length === 1 && resetResults.filter((x) => x.status === 400).length === 1);
   r = await fc.get(resetPath);
   check('reset link cannot be reused', r.status === 400);
   r = await fc.get('/reset/' + 'a'.repeat(64));
@@ -199,6 +216,8 @@ async function loginWithOtp(c, user, email, password) {
   await ad.post('/admin/users', `/admin/users/${bobId.id}/enable`, {});
 
   console.log('\n11. Change password signs out other sessions');
+  r = await a.post('/account', '/account/password', { current: PW + 'x'.repeat(60), password: 'Ch4nged!Bazar#1', confirm: 'Ch4nged!Bazar#1' });
+  check('oversized current password rejected instead of bcrypt truncation', r.status === 400 && r.text.includes('Current password is incorrect'));
   r = await a.post('/account', '/account/password', { current: PW, password: 'Ch4nged!Bazar#1', confirm: 'Ch4nged!Bazar#1' });
   check('password change OK', r.location === '/account');
   check('current session still valid', (await a.get('/dashboard')).status === 200);

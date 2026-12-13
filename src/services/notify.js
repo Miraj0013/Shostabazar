@@ -9,6 +9,7 @@ if (config.mail.host) {
     host: config.mail.host,
     port: config.mail.port,
     secure: config.mail.secure,
+    requireTLS: !config.mail.secure && config.mail.port !== 465,
     auth: config.mail.user ? { user: config.mail.user, pass: config.mail.pass } : undefined,
   });
 }
@@ -19,14 +20,16 @@ function esc(s) {
 }
 
 async function saveToDevMailbox(channel, recipient, subject, body, actionUrl) {
-  if (!config.devMailbox) return;
+  if (!config.devMailbox) return false;
   try {
     await query(
       'INSERT INTO dev_mailbox (channel, recipient, subject, body, action_url) VALUES (?, ?, ?, ?, ?)',
       [channel, recipient, subject, body, actionUrl || null]
     );
+    return true;
   } catch (err) {
     console.error('[notify] dev mailbox write failed:', err.message);
+    return false;
   }
 }
 
@@ -44,24 +47,26 @@ async function sendEmail(to, subject, text, { actionUrl, actionLabel } = {}) {
     </div>`;
   const fullText = actionUrl ? `${text}\n\n${actionLabel || 'Link'}: ${actionUrl}` : text;
 
-  await saveToDevMailbox('email', to, subject, text, actionUrl);
+  const storedInDevMailbox = await saveToDevMailbox('email', to, subject, text, actionUrl);
   if (!transporter) {
     if (!config.isProd) console.log(`[email -> ${to}] ${subject}`);
-    return;
+    return storedInDevMailbox;
   }
   try {
     await transporter.sendMail({ from: config.mail.from, to, subject, text: fullText, html });
+    return true;
   } catch (err) {
     console.error('[notify] email failed:', err.message);
+    return storedInDevMailbox;
   }
 }
 
 /** Send an SMS through Twilio's REST API if configured (otherwise dev mailbox only). */
 async function sendSms(to, text) {
-  if (!to) return;
-  await saveToDevMailbox('sms', to, 'SMS', text);
+  if (!to) return false;
+  const storedInDevMailbox = await saveToDevMailbox('sms', to, 'SMS', text);
   const { twilioSid, twilioToken, twilioFrom } = config.sms;
-  if (!twilioSid || !twilioToken || !twilioFrom) return;
+  if (!twilioSid || !twilioToken || !twilioFrom) return storedInDevMailbox;
   try {
     const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(twilioSid)}/Messages.json`, {
       method: 'POST',
@@ -72,8 +77,10 @@ async function sendSms(to, text) {
       body: new URLSearchParams({ To: to, From: twilioFrom, Body: text }),
     });
     if (!res.ok) console.error('[notify] sms failed with status', res.status);
+    return res.ok || storedInDevMailbox;
   } catch (err) {
     console.error('[notify] sms failed:', err.message);
+    return storedInDevMailbox;
   }
 }
 

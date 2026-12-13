@@ -1,7 +1,8 @@
 'use strict';
 const config = require('../config');
-const { query, one } = require('../config/db');
-const { randomOtp, randomToken, sha256 } = require('../utils/crypto');
+const { pool, query, one } = require('../config/db');
+const { randomOtp, randomToken, sha256, hmac256 } = require('../utils/crypto');
+const { safeLocalPath } = require('../utils/validate');
 const { audit } = require('./audit');
 const { sendEmail, sendSms } = require('./notify');
 
@@ -29,11 +30,44 @@ function lockRemainingMinutes(user) {
  * Returns { locked, remaining }.
  */
 async function registerFailure(req, user, reason) {
-  await query('UPDATE users SET failed_attempts = failed_attempts + 1 WHERE id = ?', [user.id]);
-  const { failed_attempts: attempts } = await one('SELECT failed_attempts FROM users WHERE id = ?', [user.id]);
+  const conn = await pool.getConnection();
+  let attempts = 0;
+  let locked = false;
+  let newlyLocked = false;
+  try {
+    await conn.beginTransaction();
+    const [rows] = await conn.query(
+      'SELECT failed_attempts, (lock_until > UTC_TIMESTAMP()) AS locked_now FROM users WHERE id = ? FOR UPDATE',
+      [user.id]
+    );
+    if (!rows.length) {
+      await conn.commit();
+      return { locked: false, remaining: 0 };
+    }
+    if (Number(rows[0].locked_now) === 1) {
+      locked = true;
+    } else {
+      attempts = Number(rows[0].failed_attempts || 0) + 1;
+      if (attempts >= security.maxFailedAttempts) {
+        await conn.query(
+          'UPDATE users SET failed_attempts = 0, lock_until = ? WHERE id = ?',
+          [minutesFromNow(security.lockMinutes), user.id]
+        );
+        locked = true;
+        newlyLocked = true;
+      } else {
+        await conn.query('UPDATE users SET failed_attempts = ? WHERE id = ?', [attempts, user.id]);
+      }
+    }
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    throw err;
+  } finally {
+    conn.release();
+  }
 
-  if (attempts >= security.maxFailedAttempts) {
-    await query('UPDATE users SET failed_attempts = 0, lock_until = ? WHERE id = ?', [minutesFromNow(security.lockMinutes), user.id]);
+  if (newlyLocked) {
     await audit(req, 'ACCOUNT_LOCKED', { userId: user.id, username: user.username, details: `${attempts} failed attempts (${reason})` });
     await sendEmail(
       user.email,
@@ -43,22 +77,31 @@ async function registerFailure(req, user, reason) {
     );
     return { locked: true, remaining: 0 };
   }
+  if (locked) return { locked: true, remaining: 0 };
+
   await audit(req, 'LOGIN_FAILED', { userId: user.id, username: user.username, details: `${reason}; attempt ${attempts}/${security.maxFailedAttempts}` });
   return { locked: false, remaining: security.maxFailedAttempts - attempts };
 }
 
-/** Create a fresh 6-digit email/SMS OTP. Only the SHA-256 hash is stored. */
+/** Create a fresh 6-digit email/SMS OTP. Only its keyed HMAC-SHA-256 is stored. */
 async function issueLoginOtp(req, user) {
   const code = randomOtp();
   await query('DELETE FROM otp_codes WHERE user_id = ? AND purpose = ?', [user.id, 'login']);
   await query('INSERT INTO otp_codes (user_id, code_hash, purpose, expires_at) VALUES (?, ?, ?, ?)', [
-    user.id, sha256(code), 'login', minutesFromNow(security.otpTtlMinutes),
+    user.id, hmac256(code), 'login', minutesFromNow(security.otpTtlMinutes),
   ]);
-  await sendEmail(
+  const delivered = await sendEmail(
     user.email,
     `${code} is your ShostaBazar verification code`,
     `Hi ${user.username},\n\nYour sign-in verification code is: ${code}\n\nIt expires in ${security.otpTtlMinutes} minutes. Never share this code with anyone - ShostaBazar staff will never ask for it.`
   );
+  if (!delivered) {
+    await query('DELETE FROM otp_codes WHERE user_id = ? AND purpose = ?', [user.id, 'login']);
+    const error = new Error('The sign-in verification email could not be delivered. Please try again later.');
+    error.status = 503;
+    error.expose = true;
+    throw error;
+  }
   if (user.phone) await sendSms(user.phone, `ShostaBazar code: ${code} (valid ${security.otpTtlMinutes} min). Do not share it.`);
   await audit(req, 'OTP_SENT', { userId: user.id, username: user.username });
 }
@@ -90,24 +133,23 @@ async function checkDevice(req, res, user) {
   const known = await one('SELECT id FROM known_devices WHERE user_id = ? AND device_hash = ?', [user.id, deviceHash]);
   if (known) {
     await query('UPDATE known_devices SET last_seen = CURRENT_TIMESTAMP, ip = ? WHERE id = ?', [req.ip, known.id]);
-    return false;
+    return { isNewDevice: false, notified: false };
   }
 
-  const { n: previousDevices } = await one('SELECT COUNT(*) AS n FROM known_devices WHERE user_id = ?', [user.id]);
   const label = describeDevice(ua);
   await query('INSERT INTO known_devices (user_id, device_hash, device_label, ip) VALUES (?, ?, ?, ?)', [user.id, deviceHash, label, req.ip]);
 
-  if (previousDevices > 0) {
-    await audit(req, 'NEW_DEVICE_LOGIN', { userId: user.id, username: user.username, details: label });
-    await sendEmail(
-      user.email,
-      'New device sign-in to your ShostaBazar account',
-      `Hi ${user.username},\n\nYour account was just accessed from a new device.\n\nDevice: ${label}\nIP address: ${req.ip}\nTime: ${new Date().toUTCString()}\n\nIf this was you, no action is needed. If not, reset your password immediately - this will sign out every other session.`,
-      { actionUrl: `${config.appUrl}/forgot`, actionLabel: 'Secure my account' }
-    );
-    if (user.phone) await sendSms(user.phone, `ShostaBazar: new sign-in from ${label} (IP ${req.ip}). Not you? Reset your password now.`);
-  }
-  return true;
+  await audit(req, 'NEW_DEVICE_LOGIN', { userId: user.id, username: user.username, details: label });
+  const emailSent = await sendEmail(
+    user.email,
+    'New device sign-in to your ShostaBazar account',
+    `Hi ${user.username},\n\nYour account was just accessed from a new device.\n\nDevice: ${label}\nIP address: ${req.ip}\nTime: ${new Date().toUTCString()}\n\nIf this was you, no action is needed. If not, reset your password immediately - this will sign out every other session.`,
+    { actionUrl: `${config.appUrl}/forgot`, actionLabel: 'Secure my account' }
+  );
+  const smsSent = user.phone ? await sendSms(user.phone, `ShostaBazar: new sign-in from ${label} (IP ${req.ip}). Not you? Reset your password now.`) : false;
+  const notified = !!(emailSent || smsSent);
+  if (!notified) await audit(req, 'NEW_DEVICE_ALERT_FAILED', { userId: user.id, username: user.username, details: label });
+  return { isNewDevice: true, notified };
 }
 
 /** Final step after password + 2FA succeeded. */
@@ -123,11 +165,18 @@ async function completeLogin(req, res, user) {
     [req.ip, user.id]
   );
   await query('DELETE FROM otp_codes WHERE user_id = ? AND purpose = ?', [user.id, 'login']);
-  const isNewDevice = await checkDevice(req, res, user);
-  await audit(req, 'LOGIN_SUCCESS', { userId: user.id, username: user.username, details: isNewDevice ? 'new device' : 'known device' });
+  const device = await checkDevice(req, res, user);
+  await audit(req, 'LOGIN_SUCCESS', { userId: user.id, username: user.username, details: device.isNewDevice ? 'new device' : 'known device' });
 
-  if (isNewDevice) req.session.flash = { type: 'info', message: 'Signed in from a new device - we sent a security alert to your email.' };
-  const safeReturn = typeof returnTo === 'string' && returnTo.startsWith('/') && !returnTo.startsWith('//') ? returnTo : null;
+  if (device.isNewDevice) {
+    req.session.flash = {
+      type: device.notified ? 'info' : 'warning',
+      message: device.notified
+        ? 'New device sign-in detected. A security alert was sent to your registered email or phone.'
+        : 'New device sign-in detected, but the security alert could not be delivered. Check your account security settings.',
+    };
+  }
+  const safeReturn = safeLocalPath(returnTo);
   return res.redirect(safeReturn || (user.role === 'admin' ? '/admin' : '/dashboard'));
 }
 

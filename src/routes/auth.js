@@ -3,10 +3,10 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const totp = require('../utils/totp');
 const config = require('../config');
-const { query, one } = require('../config/db');
+const { pool, query, one } = require('../config/db');
 const { guestOnly, limiters } = require('../middleware/security');
 const { str, isUsername, isEmail, isPhone, passwordProblems } = require('../utils/validate');
-const { sha256, safeEqual, randomToken, decrypt } = require('../utils/crypto');
+const { sha256, hmac256, safeEqual, randomToken, decrypt } = require('../utils/crypto');
 const { audit } = require('../services/audit');
 const { sendEmail } = require('../services/notify');
 const auth = require('../services/auth');
@@ -70,7 +70,8 @@ router.get('/login', guestOnly, (req, res) => {
 router.post('/login', guestOnly, limiters.login, async (req, res, next) => {
   try {
     const identifier = str(req.body.username, 254);
-    const password = typeof req.body.password === 'string' ? req.body.password.slice(0, 128) : '';
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+    const passwordWithinBcryptLimit = Buffer.byteLength(password, 'utf8') <= security.passwordMaxBytes;
     const fail = (error, status = 401) =>
       res.status(status).render('auth/login', { title: 'Sign in', error, notice: null, username: identifier });
 
@@ -80,7 +81,7 @@ router.post('/login', guestOnly, limiters.login, async (req, res, next) => {
     // `' OR '1'='1` is just treated as a (non-existent) username.
     const user = await one('SELECT * FROM users WHERE username = ? OR email = ? LIMIT 1', [identifier, identifier.toLowerCase()]);
     if (!user) {
-      await bcrypt.compare(password, DUMMY_HASH);
+      await bcrypt.compare(passwordWithinBcryptLimit ? password : 'oversized-password-input', DUMMY_HASH);
       await audit(req, 'LOGIN_FAILED', { username: identifier, details: 'unknown user' });
       return fail('Invalid username or password.');
     }
@@ -91,12 +92,18 @@ router.post('/login', guestOnly, limiters.login, async (req, res, next) => {
       return fail(`Too many failed attempts. This account is locked - try again in ${lockedFor} minute(s) or reset your password.`, 423);
     }
     if (!user.is_active) {
-      await bcrypt.compare(password, DUMMY_HASH);
+      await bcrypt.compare(passwordWithinBcryptLimit ? password : 'oversized-password-input', DUMMY_HASH);
       await audit(req, 'LOGIN_BLOCKED_DISABLED', { userId: user.id, username: user.username });
       return fail('This account has been disabled. Please contact support.', 403);
     }
 
-    const ok = await bcrypt.compare(password, user.password_hash);
+    // Always perform one bcrypt comparison, even for oversized input, to avoid
+    // making account existence obvious through a much faster failure path.
+    const passwordMatches = await bcrypt.compare(
+      passwordWithinBcryptLimit ? password : 'oversized-password-input',
+      user.password_hash
+    );
+    const ok = passwordWithinBcryptLimit && passwordMatches;
     if (!ok) {
       const { locked, remaining } = await auth.registerFailure(req, user, 'wrong password');
       if (locked) return fail(`Too many failed attempts. Your account is locked for ${security.lockMinutes} minutes. We emailed you about it.`, 423);
@@ -170,8 +177,12 @@ router.post('/verify-2fa', guestOnly, limiters.otp, async (req, res, next) => {
           afterTimeStep: user.totp_last_step ?? undefined, // a code can be used only once
         });
         if (result.valid) {
-          ok = true;
-          await query('UPDATE users SET totp_last_step = ? WHERE id = ?', [result.timeStep, user.id]);
+          // Compare-and-set makes a TOTP step single-use even if two requests race.
+          const consumed = await query(
+            'UPDATE users SET totp_last_step = ? WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)',
+            [result.timeStep, user.id, result.timeStep]
+          );
+          ok = consumed.affectedRows === 1;
         }
       } else {
         const otp = await one(
@@ -179,9 +190,19 @@ router.post('/verify-2fa', guestOnly, limiters.otp, async (req, res, next) => {
           [user.id, 'login']
         );
         if (otp && new Date(otp.expires_at) > new Date() && otp.attempts < security.otpMaxAttempts) {
-          ok = safeEqual(sha256(code), otp.code_hash);
-          if (ok) await query('UPDATE otp_codes SET used_at = CURRENT_TIMESTAMP WHERE id = ?', [otp.id]);
-          else await query('UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ?', [otp.id]);
+          if (safeEqual(hmac256(code), otp.code_hash)) {
+            // Claim the OTP in one conditional UPDATE; only one concurrent request wins.
+            const consumed = await query(
+              'UPDATE otp_codes SET used_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ? AND used_at IS NULL AND expires_at > UTC_TIMESTAMP() AND attempts < ?',
+              [otp.id, user.id, security.otpMaxAttempts]
+            );
+            ok = consumed.affectedRows === 1;
+          } else {
+            await query(
+              'UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ? AND used_at IS NULL AND attempts < ?',
+              [otp.id, security.otpMaxAttempts]
+            );
+          }
         } else if (otp) {
           return render('This code has expired. Click "Resend code" to get a new one.');
         }
@@ -269,10 +290,10 @@ async function findResetToken(token) {
   const row = await one(
     `SELECT pr.id, pr.user_id, pr.expires_at, u.username, u.email, u.password_hash
        FROM password_resets pr JOIN users u ON u.id = pr.user_id
-      WHERE pr.token_hash = ? AND pr.used_at IS NULL`,
+      WHERE pr.token_hash = ? AND pr.used_at IS NULL AND pr.expires_at > UTC_TIMESTAMP()`,
     [sha256(token)]
   );
-  if (!row || new Date(row.expires_at) < new Date()) return null;
+  if (!row) return null;
   return row;
 }
 
@@ -281,6 +302,8 @@ const invalidLink = (res) => res.status(400).render('error', {
 });
 
 router.get('/reset/:token', async (req, res, next) => {
+  res.set('Referrer-Policy', 'no-referrer');
+  res.set('Cache-Control', 'no-store');
   try {
     const row = await findResetToken(req.params.token);
     if (!row) return invalidLink(res);
@@ -289,6 +312,8 @@ router.get('/reset/:token', async (req, res, next) => {
 });
 
 router.post('/reset/:token', limiters.forgot, async (req, res, next) => {
+  res.set('Referrer-Policy', 'no-referrer');
+  res.set('Cache-Control', 'no-store');
   try {
     const row = await findResetToken(req.params.token);
     if (!row) return invalidLink(res);
@@ -299,14 +324,33 @@ router.post('/reset/:token', limiters.forgot, async (req, res, next) => {
     if (errors.length) return res.status(400).render('auth/reset', { title: 'Choose a new password', token: req.params.token, errors });
 
     const hash = await bcrypt.hash(password, security.bcryptRounds);
-    // session_version + 1 signs out every existing session of this user.
-    await query(
-      `UPDATE users SET password_hash = ?, password_changed_at = CURRENT_TIMESTAMP, failed_attempts = 0,
-              lock_until = NULL, session_version = session_version + 1 WHERE id = ?`,
-      [hash, row.user_id]
-    );
-    await query('UPDATE password_resets SET used_at = CURRENT_TIMESTAMP WHERE id = ?', [row.id]);
-    await query('DELETE FROM password_resets WHERE user_id = ? AND id <> ?', [row.user_id, row.id]);
+    // Claim the reset token and update the password in one transaction. Concurrent
+    // submissions cannot both succeed, even if both looked up the token beforehand.
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [claim] = await conn.query(
+        'UPDATE password_resets SET used_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ? AND used_at IS NULL AND expires_at > UTC_TIMESTAMP()',
+        [row.id, row.user_id]
+      );
+      if (claim.affectedRows !== 1) {
+        await conn.rollback();
+        return invalidLink(res);
+      }
+      // session_version + 1 signs out every existing session of this user.
+      await conn.query(
+        `UPDATE users SET password_hash = ?, password_changed_at = CURRENT_TIMESTAMP, failed_attempts = 0,
+                lock_until = NULL, session_version = session_version + 1 WHERE id = ?`,
+        [hash, row.user_id]
+      );
+      await conn.query('DELETE FROM password_resets WHERE user_id = ? AND id <> ?', [row.user_id, row.id]);
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
     await audit(req, 'PASSWORD_RESET_DONE', { userId: row.user_id, username: row.username });
     await sendEmail(row.email, 'Your ShostaBazar password was changed', `Hi ${row.username},\n\nYour password was just reset from IP ${req.ip}. All other sessions were signed out.\n\nIf you did not do this, contact support immediately.`);
 

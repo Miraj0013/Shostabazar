@@ -4,6 +4,7 @@ const { rateLimit } = require('express-rate-limit');
 const config = require('../config');
 const { one } = require('../config/db');
 const { randomToken, safeEqual } = require('../utils/crypto');
+const { safeLocalPath } = require('../utils/validate');
 const { audit } = require('../services/audit');
 
 /* ------------------------------------------------------------------ *
@@ -100,7 +101,7 @@ async function loadUser(req, res, next) {
 
 function requireAuth(req, res, next) {
   if (req.user) return next();
-  req.session.returnTo = req.method === 'GET' && req.originalUrl.startsWith('/') && !req.originalUrl.startsWith('//') ? req.originalUrl : undefined;
+  req.session.returnTo = req.method === 'GET' ? safeLocalPath(req.originalUrl) : undefined;
   req.flash('info', 'Please sign in to continue.');
   return res.redirect('/login');
 }
@@ -147,6 +148,7 @@ const limiters = {
   otp: limiter(15, 20, 'Too many verification attempts. Try again in 15 minutes.'),
   register: limiter(60, 10, 'Too many accounts created from your network. Try again later.'),
   forgot: limiter(60, 5, 'Too many password reset requests. Try again in an hour.'),
+  sensitive: limiter(15, 10, 'Too many security-setting changes. Please wait 15 minutes and try again.'),
 };
 
 module.exports = {

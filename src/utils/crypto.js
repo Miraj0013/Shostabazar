@@ -2,6 +2,9 @@
 const crypto = require('crypto');
 const { encryptionKey } = require('../config');
 
+// Domain-separate the OTP hashing key from the AES-GCM encryption key.
+const otpHashKey = crypto.createHmac('sha256', encryptionKey).update('shostabazar:otp-code-hmac:v1').digest();
+
 /** Cryptographically secure random token (hex). */
 function randomToken(bytes = 32) {
   return crypto.randomBytes(bytes).toString('hex');
@@ -14,6 +17,11 @@ function randomOtp() {
 
 function sha256(value) {
   return crypto.createHash('sha256').update(String(value)).digest('hex');
+}
+
+/** Keyed hash for low-entropy OTPs: a database-only leak cannot brute-force codes offline. */
+function hmac256(value) {
+  return crypto.createHmac('sha256', otpHashKey).update(String(value)).digest('hex');
 }
 
 /** Constant-time comparison of two strings (prevents timing attacks). */
@@ -40,4 +48,4 @@ function decrypt(payload) {
   return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
 }
 
-module.exports = { randomToken, randomOtp, sha256, safeEqual, encrypt, decrypt };
+module.exports = { randomToken, randomOtp, sha256, hmac256, safeEqual, encrypt, decrypt };

@@ -21,7 +21,7 @@
     var confirm = document.getElementById('confirm');
     var hint = document.getElementById('match-hint');
     var rules = {
-      length: function (v) { return v.length >= 8; },
+      length: function (v) { return Array.from(v).length >= 12; },
       lower: function (v) { return /[a-z]/.test(v); },
       upper: function (v) { return /[A-Z]/.test(v); },
       digit: function (v) { return /[0-9]/.test(v); },
@@ -36,7 +36,11 @@
         var li = document.querySelector('#policy [data-rule="' + k + '"]');
         if (li) li.classList.toggle('ok', ok);
       });
-      if (v.length >= 14 && score === 5) score = 5; else if (score === 5) score = 4;
+      var byteLimitOk = !!v && new TextEncoder().encode(v).length <= 72;
+      var byteRule = document.querySelector('#policy [data-rule="bytes"]');
+      if (byteRule) byteRule.classList.toggle('ok', byteLimitOk);
+      if (!byteLimitOk) score = Math.max(0, score - 1);
+      if (Array.from(v).length >= 16 && score >= 5) score = 5; else if (score >= 5) score = 4;
       bar.className = 'strength-bar' + (v ? ' s' + Math.max(1, score) : '');
       if (confirm && hint) {
         if (!confirm.value) { hint.textContent = ''; hint.className = 'hint'; }
